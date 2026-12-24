@@ -10,7 +10,7 @@ enum Theme: String, CaseIterable {
 enum Tab: String, CaseIterable { case files = "Files", text = "Text" }
 
 struct PreviewKey: Hashable {
-    var tab: Tab, id: UUID?, turns: Int, brightness: Double, trim: Bool
+    var tab: Tab, id: UUID?, turns: Int, brightness: Double, trim: Bool, split: Int
     var text: String, size: Int, bold: Bool, align: TextAlign, textTurns: Int, strength: Int
 }
 
@@ -32,6 +32,9 @@ final class Model: ObservableObject {
     @Published var align: TextAlign = .left
     @Published var textTurns = 0
     @Published var copies = 1
+    /// Strips side by side for a print wider than the paper (a shipping label). 1 = off. Not saved, so a big print never surprises.
+    @Published var split = 1
+    @Published var sizeNote: String?
     @Published var status = "Ready"
     @Published var busy = false
     @Published var printing = false
@@ -51,7 +54,7 @@ final class Model: ObservableObject {
     }
 
     var index: Int? { items.firstIndex { $0.id == selected } }
-    var key: PreviewKey { PreviewKey(tab: tab, id: selected, turns: index.map { items[$0].turns } ?? 0, brightness: brightness, trim: trim, text: tab == .text ? text : "", size: size, bold: bold, align: align, textTurns: textTurns, strength: darkness) }
+    var key: PreviewKey { PreviewKey(tab: tab, id: selected, turns: index.map { items[$0].turns } ?? 0, brightness: brightness, trim: trim, split: split, text: tab == .text ? text : "", size: size, bold: bold, align: align, textTurns: textTurns, strength: darkness) }
     var hasText: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var canPrint: Bool { !busy && loading == 0 && (tab == .files ? !items.isEmpty : hasText) }
 
@@ -114,20 +117,42 @@ final class Model: ObservableObject {
         while rendering { try? await Task.sleep(nanoseconds: 20_000_000); if Task.isCancelled { return } } // one render at a time
         rendering = true; defer { rendering = false }
         let img = index.map { items[$0].image }
-        if k.tab == .files ? img == nil : !hasText { preview = nil; previewError = nil; return }
-        let r = await Task.detached { () -> Result<CGImage?, Error> in
+        if k.tab == .files ? img == nil : !hasText { preview = nil; previewError = nil; sizeNote = nil; return }
+        let r = await Task.detached { () -> Result<(CGImage?, String), Error> in
             Result {
-                let b = k.tab == .text
-                    ? try TextRender.render(k.text, size: TextRender.sizes[k.size].1, bold: k.bold, align: k.align, turns: k.textTurns)
-                    : try Encoder.render(img!, mode: .photo, turns: k.turns, brightness: k.brightness, trim: k.trim)
-                return Encoder.preview(b, strength: k.strength)
+                if k.tab == .text {
+                    let b = try TextRender.render(k.text, size: TextRender.sizes[k.size].1, bold: k.bold, align: k.align, turns: k.textTurns)
+                    return (Encoder.preview(b, strength: k.strength), "")
+                }
+                let b = try Model.bitmap(img!, k.turns, k)
+                return (Model.sideBySide(Encoder.split(b).compactMap { Encoder.preview($0, strength: k.strength) }), Model.size(b))
             }
         }.value
         if Task.isCancelled { return }
         switch r {
-        case .success(let i): preview = i; previewError = nil
-        case .failure(let e): preview = nil; previewError = e.localizedDescription
+        case .success(let (i, n)): preview = i; previewError = nil; sizeNote = n.isEmpty ? nil : n
+        case .failure(let e): preview = nil; previewError = e.localizedDescription; sizeNote = nil
         }
+    }
+
+    /// Split prints are usually labels and barcodes, so they get sharp black and white instead of dithering.
+    nonisolated static func bitmap(_ img: CGImage, _ turns: Int, _ k: PreviewKey) throws -> Bitmap {
+        try Encoder.render(img, mode: k.split > 1 ? .text : .photo, turns: turns, brightness: k.brightness, trim: k.trim, strips: k.split)
+    }
+    /// Size on paper at 8 dots per mm.
+    nonisolated static func size(_ b: Bitmap) -> String {
+        let n = b.width / Encoder.width, mm = "\(b.width / 8) × \(b.height / 8) mm"
+        return n > 1 ? "\(n) strips, together \(mm). Cut each strip along its marks and tape them side by side, dots counting from the left." : "Print size \(mm)"
+    }
+    /// Strip previews with a gap between them, showing where the cuts go.
+    nonisolated static func sideBySide(_ p: [CGImage]) -> CGImage? {
+        guard p.count > 1 else { return p.first }
+        let gap = 16, w = p.reduce(0) { $0 + $1.width } + gap * (p.count - 1), h = p.map(\.height).max() ?? 1
+        guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        var x = 0
+        for i in p { c.draw(i, in: CGRect(x: x, y: h - i.height, width: i.width, height: i.height)); x += i.width + gap }
+        return c.makeImage()
     }
 
     private func describe(_ p: PrinterInfo) -> String {
@@ -217,8 +242,11 @@ final class Model: ObservableObject {
                     }
                     return try list.enumerated().flatMap { x -> [Job] in
                         let (k2, it) = x
-                        let b = try Encoder.render(it.image, mode: .photo, turns: it.turns, brightness: k.brightness, trim: k.trim)
-                        return Array(repeating: Job(name: "file \(k2 + 1)", strips: Encoder.strips(b), rows: b.height), count: n)
+                        let parts = Encoder.split(try Model.bitmap(it.image, it.turns, k))
+                        let set = parts.enumerated().map { (j, b) in
+                            Job(name: "file \(k2 + 1)" + (parts.count > 1 ? " strip \(j + 1) of \(parts.count)" : ""), strips: Encoder.strips(b), rows: b.height)
+                        }
+                        return Array(repeating: set, count: n).flatMap { $0 }
                     }
                 }.value
                 if stop { throw UserCancelled() }
@@ -327,7 +355,7 @@ struct ContentView: View {
             RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .underPageBackgroundColor))
             RoundedRectangle(cornerRadius: 10).strokeBorder(over ? Color.accentColor : Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: 2, dash: m.preview == nil ? [6] : []))
             if let p = m.preview {
-                ScrollView { Image(decorative: p, scale: 1).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: 384).frame(maxWidth: .infinity) }.padding(8)
+                ScrollView { Image(decorative: p, scale: 1).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: CGFloat(p.width)).frame(maxWidth: .infinity) }.padding(8)
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: m.previewError == nil ? "printer" : "exclamationmark.triangle").font(.system(size: 34)).foregroundStyle(.secondary)
@@ -378,7 +406,10 @@ struct ContentView: View {
                 HStack {
                     Toggle("Trim white edges", isOn: $m.trim)
                     Spacer(minLength: 0)
+                    Picker("Split", selection: $m.split) { Text("Off").tag(1); ForEach(2...4, id: \.self) { Text("\($0) strips").tag($0) } }.fixedSize()
+                        .help("For things wider than the paper, like a shipping label: prints side-by-side strips to cut along the marks and tape together. Trim white edges makes it as big as possible.")
                 }
+                if let s = m.sizeNote { Text(s).font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true) }
                 HStack {
                     Text("Brightness")
                     Slider(value: $m.brightness, in: -1...1)

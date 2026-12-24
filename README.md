@@ -21,7 +21,8 @@ Unofficial: not affiliated with or endorsed by PeriPage. The raccoon is a parody
 - **Images and PDFs:** drag them in, paste them or choose files. PDFs print their first page.
 - **Text:** size, bold, alignment, and sideways text along the paper.
 - **Preview:** see roughly what will come out before you use paper.
-- **Adjust:** rotate, trim white edges, brightness, print strength, copies.
+- **Adjust:** rotate, trim empty borders (white, off-white or scanned paper), brightness, print strength, copies.
+- **Split big prints:** print something wider than the paper, like a shipping label, as 2 to 4 strips. Cut along the marks and tape them side by side; dots on each strip show the order.
 - **Printer check:** battery level and out-of-paper warning.
 - **Light and dark themes**, and a log you can copy if something goes wrong.
 

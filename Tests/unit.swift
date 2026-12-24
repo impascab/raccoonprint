@@ -55,12 +55,31 @@ func black(_ b:Bitmap)->Int{b.px.filter{$0==0}.count*100/b.px.count}
   for d in bk{let x=[UInt8](d);let n=Int(x[22])+Int(x[23])*256;ok=ok&&x[16]==0x1d&&x[20]==48&&x.count==24+n*48
    for r in 0..<n{for c in 0..<384{let bit=(x[24+r*48+c/8]>>UInt8(7-c%8))&1;if (bit==1) != (b.px[(rows+r)*384+c]==0){ok=false}}};rows+=n}
   check("strip bytes equal preview, \(rows) rows in \(bk.count)",ok&&rows==h&&bk.count==(h+999)/1000)}
+ do{ // split: a 2:1 image across 2 strips; black left half, white right half
+  let img=flat(255,200,100,CGRect(x:0,y:0,width:100,height:100));let b=try Encoder.render(img,mode:.text,turns:0,strips:2);let p=Encoder.split(b);let m=Encoder.markRows
+  check("split size \(b.width)x\(b.height) into \(p.count)",b.width==768&&b.height==384&&p.count==2&&p.allSatisfy{$0.width==384&&$0.height==384+2*m})
+  check("split content",p[0].px[(m+10)*384+10]==0&&p[0].px[(m+10)*384+383]==0&&p[1].px[(m+10)*384+10]==255&&p[1].px[(m+10)*384]==255)
+  check("split marks on joining edges only",p[0].px[383]==0&&p[0].px[0]==255&&p[1].px[0]==0&&p[1].px[383]==255&&p[0].px[(p[0].height-1)*384+383]==0&&p[1].px[(p[1].height-1)*384]==0)
+  func dots(_ q:Bitmap)->Int{var n=0,was=false;for x in 20..<364{let k=q.px[8*384+x]==0;if k && !was{n+=1};was=k};return n}
+  check("split numbers \(dots(p[0])) \(dots(p[1]))",dots(p[0])==1&&dots(p[1])==2)
+  check("no split is unchanged",Encoder.split(try Encoder.render(img,mode:.text,turns:0)).count==1)
+  let f4=Encoder.split(try Encoder.render(flat(0,100,100),mode:.text,turns:0,strips:4));check("4 strips, middle marked both sides",f4.count==4&&f4[1].px[0]==0&&f4[1].px[383]==0&&dots(f4[3])==4)
+ }catch{check("split \(error)",false)}
  let mid=flat(128,200,200);let b0=try! Encoder.render(mid,mode:.photo,turns:0)
  let hi=try! Encoder.render(mid,mode:.photo,turns:0,brightness:0.6),lo=try! Encoder.render(mid,mode:.photo,turns:0,brightness:-0.6)
  check("brightness \(black(lo)) > \(black(b0)) > \(black(hi))",black(lo)>black(b0)&&black(b0)>black(hi))
  let t=Encoder.trimmed(flat(255,300,300,CGRect(x:50,y:100,width:20,height:40)));check("trim \(t.width)x\(t.height)",t.width==20&&t.height==40)
  let pale=Encoder.trimmed(flat(255,300,300,CGRect(x:50,y:100,width:20,height:40)));check("trim keeps content",pale.width==20)
  do{let c=CGContext(data:nil,width:100,height:100,bitsPerComponent:8,bytesPerRow:400,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!;c.setFillColor(red:1,green:1,blue:1,alpha:1);c.fill(CGRect(x:10,y:20,width:60,height:50));let t=Encoder.trimmed(c.makeImage()!);check("white on transparent kept \(t.width)x\(t.height)",t.width==60&&t.height==50)}
+ do{ // trim: background read from the edge
+  func pic(_ bg:[CGFloat],_ f:(CGContext)->Void={_ in})->CGImage{let c=CGContext(data:nil,width:400,height:400,bitsPerComponent:8,bytesPerRow:1600,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+   c.setFillColor(red:bg[0],green:bg[1],blue:bg[2],alpha:bg[3]);c.fill(CGRect(x:0,y:0,width:400,height:400));c.setFillColor(red:0,green:0,blue:0,alpha:1);c.fill(CGRect(x:150,y:100,width:100,height:60));f(c);return c.makeImage()!}
+  func sz(_ i:CGImage)->String{let t=Encoder.trimmed(i);return "\(t.width)x\(t.height)"}
+  for (n,i) in [("off-white",pic([0.96,0.96,0.95,1])),("grey",pic([0.85,0.85,0.85,1])),("cream paper",pic([0.98,0.94,0.85,1])),("one transparent pixel",pic([1,1,1,1]){$0.clear(CGRect(x:0,y:0,width:1,height:1))}),("half-clear white",pic([1,1,1,0.5])),("speck in corner",pic([1,1,1,1]){$0.fill(CGRect(x:5,y:5,width:2,height:2))})] as [(String,CGImage)]{check("trim \(n) \(sz(i))",sz(i)=="100x60")}
+  check("trim keeps a faint line \(sz(pic([1,1,1,1]){$0.setFillColor(gray:0.8,alpha:1);$0.fill(CGRect(x:20,y:300,width:300,height:1))}))",sz(pic([1,1,1,1]){$0.setFillColor(gray:0.8,alpha:1);$0.fill(CGRect(x:20,y:300,width:300,height:1))})=="300x201")
+  check("trim leaves a photo's sky",sz(pic([0.4,0.6,1,1]){$0.setFillColor(red:0.2,green:0.5,blue:0.1,alpha:1);$0.fill(CGRect(x:0,y:0,width:400,height:200))})=="400x400")
+  let n=pic([1,1,1,1]){c in var r:UInt64=3;for y in 0..<400{for x in 0..<400 where x<150||x>=250||y<100||y>=160{r=r&*6364136223846793005&+1;c.setFillColor(gray:1-CGFloat(r>>60)/255,alpha:1);c.fill(CGRect(x:x,y:y,width:1,height:1))}}};check("trim noisy white \(sz(n))",sz(n)=="100x60")
+ }
  do{let t=try Encoder.render(flat(0,100,50),mode:.photo,turns:0,trim:true);let m=Encoder.trimMargin;check("margin \(t.width)x\(t.height)",t.width==384&&(0..<384).allSatisfy{t.px[$0]==255}&&(0..<t.height).allSatisfy{t.px[$0*384]==255&&t.px[$0*384+383]==255}&&t.px[m*384+m]==0)
   let s0=try Encoder.render(flat(0,100,50),mode:.photo,turns:1,trim:true);check("margin sideways",(0..<s0.height).allSatisfy{s0.px[$0*384]==255&&s0.px[$0*384+383]==255})}catch{check("margin",false)}
  do{let b=try Encoder.render(flat(120,100,50),mode:.photo,turns:0);func mean(_ k:Int)->Int{let d=[UInt8](Encoder.preview(b,strength:k)!.dataProvider!.data! as Data);return d.reduce(0){$0+Int($1)}/d.count};check("preview darker with strength \(mean(0))>\(mean(1))>\(mean(2))",mean(0)>mean(1)&&mean(1)>mean(2))}catch{check("preview",false)}

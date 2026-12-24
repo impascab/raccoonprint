@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1
+- New: **Split** prints a picture wider than the paper (a shipping label, say) as 2 to 4 strips side by side. Each strip has cut marks on its joining edges and dots for its order. Split prints use sharp black and white instead of dithering, for barcodes.
+- New: the print size in millimetres is shown under the options.
+- Better: **Trim white edges** reads the background colour from the picture's edge, so off-white paper, grey backgrounds and scans trim too. Stray specks and single transparent pixels no longer stop it. If the edge isn't one even colour (most photos), it still trims only white and transparent.
+- Fix: builds with older Swift compilers (the v1.0 tag didn't).
+
 ## 1.0
 First public release.
 

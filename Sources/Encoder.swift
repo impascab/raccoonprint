@@ -66,32 +66,56 @@ enum Encoder {
     /// White space kept around a trimmed image, so nothing sits on the paper's edge.
     static let trimMargin = 6
 
-    /// Crops the empty border: transparent pixels if the image has any, otherwise white ones. A blank image is returned unchanged.
+    /// How far (0...255, any channel) a pixel may differ from the background and still count as empty.
+    static let trimTolerance = 28
+
+    /// Crops the empty border. The background is read from the picture's own edge, so off-white paper,
+    /// grey backgrounds, JPEG and scanner noise trim too; transparent pixels always count as empty.
+    /// If the edge isn't one even colour (a photo), only white and transparent count. Small specks
+    /// (fewer than a handful of touching pixels) are ignored. A blank image is returned unchanged.
     static func trimmed(_ img: CGImage) -> CGImage {
         let w = img.width, h = img.height
-        guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        guard w > 2, h > 2, let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return img }
         c.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
         let p = c.data!.assumingMemoryBound(to: UInt8.self)
-        var clear = false
-        for i in 0..<w * h where p[i * 4 + 3] < 128 { clear = true; break }
-        var x0 = w, x1 = -1, y0 = h, y1 = -1
-        for y in 0..<h { for x in 0..<w {
-            let q = p + (y * w + x) * 4
-            let used = clear ? q[3] > 8 : min(q[0], q[1], q[2]) < 250
-            if used { x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = y }
-        } }
+        // Background: the median edge colour, used only if most of the edge is close to it.
+        var edge = [Int]()
+        for x in 0..<w { edge.append(x); edge.append((h - 1) * w + x) }
+        for y in 1..<h - 1 { edge.append(y * w); edge.append(y * w + w - 1) }
+        let med = (0..<4).map { k -> Int in let v = edge.map { Int(p[$0 * 4 + k]) }.sorted(); return v[v.count / 2] }
+        func near(_ i: Int, _ bg: [Int]) -> Bool { (0..<4).allSatisfy { abs(Int(p[i * 4 + $0]) - bg[$0]) <= trimTolerance } }
+        let even = edge.filter { near($0, med) }.count * 10 >= edge.count * 6
+        let bg = even ? med : [255, 255, 255, 255]
+        var mark = [Bool](repeating: false, count: w * h)
+        for i in 0..<w * h where p[i * 4 + 3] > 8 && !near(i, bg) { mark[i] = true }
+        // Keep the box around connected marks big enough to be part of the picture; lone specks and noise don't count.
+        let speck = max(6, w * h / 200_000)
+        var x0 = w, x1 = -1, y0 = h, y1 = -1, stack = [Int]()
+        for start in 0..<w * h where mark[start] {
+            mark[start] = false; stack.append(start)
+            var n = 0, bx0 = w, bx1 = -1, by0 = h, by1 = -1
+            while let i = stack.popLast() {
+                let x = i % w, y = i / w
+                n += 1; bx0 = min(bx0, x); bx1 = max(bx1, x); by0 = min(by0, y); by1 = max(by1, y)
+                for yy in max(0, y - 1)...min(h - 1, y + 1) { for xx in max(0, x - 1)...min(w - 1, x + 1) where mark[yy * w + xx] {
+                    mark[yy * w + xx] = false; stack.append(yy * w + xx)
+                } }
+            }
+            if n >= speck { x0 = min(x0, bx0); x1 = max(x1, bx1); y0 = min(y0, by0); y1 = max(y1, by1) }
+        }
         guard x1 >= 0 else { return img }
         return img.cropping(to: CGRect(x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1)) ?? img
     }
 
     /// brightness -1...1, 0 = unchanged.
-    static func render(_ source: CGImage, mode: Mode, turns: Int, brightness: Double = 0, trim: Bool = false) throws -> Bitmap {
+    /// strips > 1 renders that many paper widths side by side, to be cut apart with `split`.
+    static func render(_ source: CGImage, mode: Mode, turns: Int, brightness: Double = 0, trim: Bool = false, strips: Int = 1) throws -> Bitmap {
         let img = trim ? trimmed(source) : source
         let side = turns % 2 == 1
         let iw = CGFloat(side ? img.height : img.width), ih = CGFloat(side ? img.width : img.height)
         let m = trim ? trimMargin : 0
-        let w = width, h = max(1, Int((ih * CGFloat(w - 2 * m) / iw).rounded())) + 2 * m
+        let w = width * max(1, strips), h = max(1, Int((ih * CGFloat(w - 2 * m) / iw).rounded())) + 2 * m
         guard h <= maxRows else { throw EncodeError(msg: "Image is too long to print") }
         guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
             space: CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)!, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { throw EncodeError(msg: "Out of memory") }
@@ -128,6 +152,29 @@ enum Encoder {
             }
         }
         return Bitmap(width: w, height: h, px: out)
+    }
+
+    /// Blank rows above and below each split strip, holding the cut marks and the strip number.
+    static let markRows = 24
+
+    /// Cuts a wide bitmap into paper-wide strips, left to right. Joining edges get short cut marks
+    /// above and below the image; dots at the top count the strip's place (1 dot = leftmost).
+    static func split(_ b: Bitmap) -> [Bitmap] {
+        let n = b.width / width
+        guard n > 1 else { return [b] }
+        let h = b.height + 2 * markRows
+        return (0..<n).map { k in
+            var px = [UInt8](repeating: 255, count: width * h)
+            for y in 0..<b.height { for x in 0..<width { px[(y + markRows) * width + x] = b.px[y * b.width + k * width + x] } }
+            func dot(_ x0: Int, _ y0: Int, _ dw: Int, _ dh: Int) { for y in y0..<y0 + dh { for x in x0..<x0 + dw { px[y * width + x] = 0 } } }
+            for y0 in [0, h - 16] {
+                if k > 0 { dot(0, y0, 2, 16) }
+                if k < n - 1 { dot(width - 2, y0, 2, 16) }
+            }
+            let x0 = width / 2 - ((k + 1) * 14 - 6) / 2
+            for i in 0...k { dot(x0 + i * 14, 4, 8, 8) }
+            return Bitmap(width: width, height: h, px: px)
+        }
     }
 
     /// Rows per continuous strip (about 12.5 cm).
