@@ -17,6 +17,10 @@ Unofficial: not affiliated with or endorsed by PeriPage. The raccoon is a parody
 |---|---|
 | <img src="docs/text.png" width="400" alt="Text tab with sideways text"> | <img src="docs/dark.png" width="400" alt="RaccoonPrint in the dark theme"> |
 
+| Split a shipping label into strips | Cut along the marks and tape together |
+|---|---|
+| <img src="docs/split.png" width="400" alt="RaccoonPrint splitting a sample return label into 2 strips"> | <img src="docs/split-strips.png" width="400" alt="The two printed strips side by side, with cut marks and order dots"> |
+
 ## What it does
 - **Images and PDFs:** drag them in, paste them or choose files. PDFs print their first page.
 - **Text:** size, bold, alignment, and sideways text along the paper.
