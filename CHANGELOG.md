@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2
+- New: PDFs bring all their pages. Pick one page or all of them; **Join pages** prints them as one continuous strip with no gaps; **Separate pages** turns each page into its own item.
+- New: a **Size** menu (Fit paper, 2 to 4 strips, True size) replaces Split. True size prints a PDF at its real size, with as many strips as it needs.
+- Better: Trim turns on when you add a PDF, so page margins don't shrink everything. PDFs are drawn sharper.
+
 ## 1.1
 - New: **Split** prints a picture wider than the paper (a shipping label, say) as 2 to 4 strips side by side. Each strip has cut marks on its joining edges and dots for its order. Split prints use sharp black and white instead of dithering, for barcodes.
 - New: the print size in millimetres is shown under the options.

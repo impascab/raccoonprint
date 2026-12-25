@@ -65,6 +65,24 @@ func black(_ b:Bitmap)->Int{b.px.filter{$0==0}.count*100/b.px.count}
   check("no split is unchanged",Encoder.split(try Encoder.render(img,mode:.text,turns:0)).count==1)
   let f4=Encoder.split(try Encoder.render(flat(0,100,100),mode:.text,turns:0,strips:4));check("4 strips, middle marked both sides",f4.count==4&&f4[1].px[0]==0&&f4[1].px[383]==0&&dots(f4[3])==4)
  }catch{check("split \(error)",false)}
+ do{ // PDF: pages, true size, joining
+  func pdf(_ sizes:[(Double,Double)])->Data{let d=NSMutableData();var box=CGRect.zero;let c=CGContext(consumer:CGDataConsumer(data:d)!,mediaBox:&box,nil)!
+   for (w,h) in sizes{var b=CGRect(x:0,y:0,width:w*72/25.4,height:h*72/25.4);c.beginPage(mediaBox:&b);c.setFillColor(gray:0,alpha:1);c.fill(b.insetBy(dx:b.width*0.1,dy:b.height*0.1));c.endPage()};c.closePDF();return d as Data}
+  let doc=try Encoder.pdfDocument(pdf([(100,50),(210,297),(400,100)]));check("pdf pages \(doc.numberOfPages)",doc.numberOfPages==3)
+  let (p1,ppm)=try Encoder.pdfPage(doc,1);check("pdf page 1 at \(p1.width) px, \(String(format:"%.1f",ppm)) px/mm",abs(ppm-10)<0.2&&abs(Double(p1.width)-1000)<15)
+  check("true size: 80 mm of content needs 2 strips",try Encoder.trueStrips(p1,turns:0,trim:true,dotsPerPx:8/ppm)==2)
+  check("true size: untrimmed 100 mm needs 3 strips",try Encoder.trueStrips(p1,turns:0,trim:false,dotsPerPx:8/ppm)==3)
+  let tb=try Encoder.render(p1,mode:.text,turns:0,trim:true,strips:2,dotsPerPx:8/ppm);var ink=0;for x in 0..<tb.width where tb.px[(tb.height/2)*tb.width+x]==0{ink+=1};check("true size: 80 mm prints \(ink) dots wide",abs(ink-640)<=4&&tb.width==768)
+  let (p2,ppm2)=try Encoder.pdfPage(doc,2);check("true size: A4 page needs 5 strips",try Encoder.trueStrips(p2,turns:0,trim:false,dotsPerPx:8/ppm2)==5)
+  let (p3,ppm3)=try Encoder.pdfPage(doc,3);var big=false;do{_=try Encoder.trueStrips(p3,turns:0,trim:false,dotsPerPx:8/ppm3)}catch{big=true};check("true size: 400 mm page refused",big)
+  let a=try Encoder.render(flat(0,100,50),mode:.text,turns:0),b=try Encoder.render(flat(0,100,100),mode:.text,turns:0);let st=try Encoder.stack([a,b])
+  check("stack \(st.height) rows",st.height==a.height+b.height&&st.px[(a.height-1)*384+10]==0&&st.px[a.height*384+10]==0)
+  let ja=try Encoder.render(flat(0,100,50),mode:.text,turns:0,trim:true),jb=try Encoder.render(flat(0,100,100),mode:.text,turns:0,trim:true);let js=try Encoder.stack([ja,jb]);let mg=Encoder.trimMargin
+  var hole=false;for y in mg..<(js.height-mg) where js.px[y*384+100]==255{hole=true}
+  let edges=js.px[0]==255 && js.px[(js.height-1)*384]==255
+  check("joined pages: no blank rows at the join, \(js.height) rows",js.height==ja.height+jb.height-2*mg && !hole && edges)
+  var long=false;do{_=try Encoder.stack(Array(repeating:b,count:60))}catch{long=true};check("stack refuses over max rows",long)
+ }catch{check("pdf \(error)",false)}
  let mid=flat(128,200,200);let b0=try! Encoder.render(mid,mode:.photo,turns:0)
  let hi=try! Encoder.render(mid,mode:.photo,turns:0,brightness:0.6),lo=try! Encoder.render(mid,mode:.photo,turns:0,brightness:-0.6)
  check("brightness \(black(lo)) > \(black(b0)) > \(black(hi))",black(lo)>black(b0)&&black(b0)>black(hi))

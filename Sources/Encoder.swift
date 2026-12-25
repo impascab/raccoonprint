@@ -13,22 +13,8 @@ enum Encoder {
 
     static func load(_ url: URL) throws -> CGImage {
         if url.pathExtension.lowercased() == "pdf" {
-            guard let doc = CGPDFDocument(url as CFURL) else { throw EncodeError(msg: "Can't read this PDF") }
-            guard doc.isUnlocked else { throw EncodeError(msg: "This PDF is password-protected") }
-            guard let page = doc.page(at: 1) else { throw EncodeError(msg: "Can't read this PDF") }
-            var box = page.getBoxRect(.cropBox)
-            if page.rotationAngle % 180 != 0 { box = CGRect(x: 0, y: 0, width: box.height, height: box.width) }
-            guard box.width > 1, box.height > 1 else { throw EncodeError(msg: "Empty PDF page") }
-            let s = min(1200 / box.width, 6000 / box.height)
-            let w = max(1, Int(box.width * s)), h = max(1, Int(box.height * s))
-            guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw EncodeError(msg: "Can't draw PDF") }
-            c.setFillColor(.white); c.fill(CGRect(x: 0, y: 0, width: w, height: h))
-            c.scaleBy(x: s, y: s)
-            c.concatenate(page.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: box.size), rotate: 0, preserveAspectRatio: true))
-            c.drawPDFPage(page)
-            guard let i = c.makeImage() else { throw EncodeError(msg: "Can't draw PDF") }
-            return i
+            guard let data = try? Data(contentsOf: url) else { throw EncodeError(msg: "Can't read this PDF") }
+            return try pdfPage(try pdfDocument(data), 1).0
         }
         guard let s = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw EncodeError(msg: "Can't read this file") }
         return try load(s)
@@ -37,6 +23,34 @@ enum Encoder {
     static func load(data: Data) throws -> CGImage {
         guard let s = CGImageSourceCreateWithData(data as CFData, nil) else { throw EncodeError(msg: "Can't read this image") }
         return try load(s)
+    }
+
+    static func pdfDocument(_ data: Data) throws -> CGPDFDocument {
+        guard let p = CGDataProvider(data: data as CFData), let doc = CGPDFDocument(p) else { throw EncodeError(msg: "Can't read this PDF") }
+        guard doc.isUnlocked else { throw EncodeError(msg: "This PDF is password-protected") }
+        guard doc.numberOfPages > 0 else { throw EncodeError(msg: "This PDF has no pages") }
+        return doc
+    }
+
+    /// PDF pages are drawn at about this many pixels per mm (254 dpi): sharp even across 4 strips.
+    static let pdfPxPerMM = 10.0
+
+    /// Page n (from 1) drawn on white, and its pixels per mm, for True size.
+    static func pdfPage(_ doc: CGPDFDocument, _ n: Int) throws -> (CGImage, Double) {
+        guard let page = doc.page(at: n) else { throw EncodeError(msg: "Can't read page \(n) of this PDF") }
+        var box = page.getBoxRect(.cropBox)
+        if page.rotationAngle % 180 != 0 { box = CGRect(x: 0, y: 0, width: box.height, height: box.width) }
+        guard box.width > 1, box.height > 1 else { throw EncodeError(msg: "Empty PDF page") }
+        let s = min(pdfPxPerMM * 25.4 / 72, 8000 / max(box.width, box.height)) // pixels per point
+        let w = max(1, Int(box.width * s)), h = max(1, Int(box.height * s))
+        guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw EncodeError(msg: "Can't draw PDF") }
+        c.setFillColor(.white); c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        c.scaleBy(x: s, y: s)
+        c.concatenate(page.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: box.size), rotate: 0, preserveAspectRatio: true))
+        c.drawPDFPage(page)
+        guard let i = c.makeImage() else { throw EncodeError(msg: "Can't draw PDF") }
+        return (i, s * 72 / 25.4)
     }
 
     /// Pages in a PDF or TIFF, 1 for anything else.
@@ -110,12 +124,15 @@ enum Encoder {
 
     /// brightness -1...1, 0 = unchanged.
     /// strips > 1 renders that many paper widths side by side, to be cut apart with `split`.
-    static func render(_ source: CGImage, mode: Mode, turns: Int, brightness: Double = 0, trim: Bool = false, strips: Int = 1) throws -> Bitmap {
+    /// dotsPerPx draws the image at that scale (True size), centred, instead of filling the width.
+    static func render(_ source: CGImage, mode: Mode, turns: Int, brightness: Double = 0, trim: Bool = false, strips: Int = 1, dotsPerPx: Double? = nil) throws -> Bitmap {
         let img = trim ? trimmed(source) : source
         let side = turns % 2 == 1
         let iw = CGFloat(side ? img.height : img.width), ih = CGFloat(side ? img.width : img.height)
         let m = trim ? trimMargin : 0
-        let w = width * max(1, strips), h = max(1, Int((ih * CGFloat(w - 2 * m) / iw).rounded())) + 2 * m
+        let w = width * max(1, strips)
+        let tw = dotsPerPx.map { min(w - 2 * m, max(1, Int((Double(iw) * $0).rounded()))) } ?? w - 2 * m
+        let th = max(1, Int((ih * CGFloat(tw) / iw).rounded())), h = th + 2 * m
         guard h <= maxRows else { throw EncodeError(msg: "Image is too long to print") }
         guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
             space: CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)!, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { throw EncodeError(msg: "Out of memory") }
@@ -123,7 +140,7 @@ enum Encoder {
         c.interpolationQuality = .high
         c.translateBy(x: CGFloat(w) / 2, y: CGFloat(h) / 2)
         c.rotate(by: -CGFloat(turns) * .pi / 2)
-        let dw = CGFloat((side ? h : w) - 2 * m), dh = CGFloat((side ? w : h) - 2 * m)
+        let dw = CGFloat(side ? th : tw), dh = CGFloat(side ? tw : th)
         c.draw(img, in: CGRect(x: -dw / 2, y: -dh / 2, width: dw, height: dh))
         let g = c.data!.assumingMemoryBound(to: UInt8.self)
         if brightness != 0 {
@@ -152,6 +169,36 @@ enum Encoder {
             }
         }
         return Bitmap(width: w, height: h, px: out)
+    }
+
+    /// Most strips True size may use; wider than this is refused.
+    static let maxStrips = 8
+
+    /// Strips needed to print an image at its real size (dotsPerPx = printer dots per image pixel).
+    static func trueStrips(_ source: CGImage, turns: Int, trim: Bool, dotsPerPx: Double) throws -> Int {
+        let img = trim ? trimmed(source) : source
+        let dots = Double(turns % 2 == 1 ? img.height : img.width) * dotsPerPx + Double(trim ? 2 * trimMargin : 0)
+        let n = max(1, Int((dots / Double(width)).rounded(.up)))
+        guard n <= maxStrips else { throw EncodeError(msg: "Too wide for True size (it needs \(n) strips). Choose 4 strips instead.") }
+        return n
+    }
+
+    /// Bitmaps of the same width as one continuous print: blank rows where two of them meet are dropped,
+    /// so each page's content runs straight into the next.
+    static func stack(_ bs: [Bitmap]) throws -> Bitmap {
+        guard let first = bs.first else { throw EncodeError(msg: "Nothing to print") }
+        let w = first.width
+        func blank(_ b: Bitmap, _ y: Int) -> Bool { !b.px[y * w..<(y + 1) * w].contains(0) }
+        var px = [UInt8]()
+        for (i, b) in bs.enumerated() {
+            var top = 0, bottom = b.height
+            if i > 0 { while top < bottom && blank(b, top) { top += 1 } }
+            if i < bs.count - 1 { while bottom > top && blank(b, bottom - 1) { bottom -= 1 } }
+            px += b.px[top * w..<bottom * w]
+            guard px.count / w <= maxRows else { throw EncodeError(msg: "Joined pages are too long to print (over \(maxRows / 8 / 10) cm). Print fewer pages or don't join them.") }
+        }
+        guard !px.isEmpty else { return first }
+        return Bitmap(width: w, height: px.count / w, px: px)
     }
 
     /// Blank rows above and below each split strip, holding the cut marks and the strip number.

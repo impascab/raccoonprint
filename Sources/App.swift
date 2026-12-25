@@ -2,7 +2,17 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-struct Item: Identifiable { let id = UUID(); let name: String; let image: CGImage; var turns = 0 }
+struct Item: Identifiable {
+    let id = UUID(); let name: String; let image: CGImage; var turns = 0
+    var pdf: PDFSource? = nil
+    /// PDF page to print, 0 = all of them.
+    var page = 0
+    /// All pages as one continuous print, without tear gaps.
+    var join = true
+    var pageList: [Int] { pdf.map { page == 0 ? $0.pages : [page] } ?? [] }
+}
+/// A PDF kept in memory (so it still prints if the file moves), and the pages this item covers.
+struct PDFSource { let data: Data; let pages: [Int] }
 enum Theme: String, CaseIterable {
     case system = "System", light = "Light", dark = "Dark"
     @MainActor func apply() { NSApp?.appearance = self == .system ? nil : NSAppearance(named: self == .dark ? .darkAqua : .aqua) }
@@ -10,7 +20,7 @@ enum Theme: String, CaseIterable {
 enum Tab: String, CaseIterable { case files = "Files", text = "Text" }
 
 struct PreviewKey: Hashable {
-    var tab: Tab, id: UUID?, turns: Int, brightness: Double, trim: Bool, split: Int
+    var tab: Tab, id: UUID?, turns: Int, brightness: Double, trim: Bool, split: Int, page: Int, join: Bool
     var text: String, size: Int, bold: Bool, align: TextAlign, textTurns: Int, strength: Int
 }
 
@@ -54,7 +64,7 @@ final class Model: ObservableObject {
     }
 
     var index: Int? { items.firstIndex { $0.id == selected } }
-    var key: PreviewKey { PreviewKey(tab: tab, id: selected, turns: index.map { items[$0].turns } ?? 0, brightness: brightness, trim: trim, split: split, text: tab == .text ? text : "", size: size, bold: bold, align: align, textTurns: textTurns, strength: darkness) }
+    var key: PreviewKey { PreviewKey(tab: tab, id: selected, turns: index.map { items[$0].turns } ?? 0, brightness: brightness, trim: trim, split: split, page: index.map { items[$0].page } ?? 0, join: index.map { items[$0].join } ?? true, text: tab == .text ? text : "", size: size, bold: bold, align: align, textTurns: textTurns, strength: darkness) }
     var hasText: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var canPrint: Bool { !busy && loading == 0 && (tab == .files ? !items.isEmpty : hasText) }
 
@@ -76,6 +86,18 @@ final class Model: ObservableObject {
                 guard items.count < Model.maxItems else { fail("The list is full (\(Model.maxItems) files)."); break }
                 added += 1; let n = added
                 do {
+                    if kind == "pdf" {
+                        let (img, data, count) = try await Task.detached { () throws -> (CGImage, Data, Int) in
+                            guard (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize).map({ $0 <= 200_000_000 }) ?? true else { throw EncodeError(msg: "PDF is too large (over 200 MB)") }
+                            guard let data = try? Data(contentsOf: u) else { throw EncodeError(msg: "Can't read this PDF") }
+                            let doc = try Encoder.pdfDocument(data)
+                            return (try Encoder.pdfPage(doc, 1).0, data, doc.numberOfPages)
+                        }.value
+                        let i = Item(name: u.lastPathComponent, image: img, pdf: PDFSource(data: data, pages: Array(1...count)))
+                        items.append(i); selected = i.id; log.add("Added file \(n) (pdf, \(count) page\(count == 1 ? "" : "s"))")
+                        if !trim { trim = true; log.add("Trim turned on for the PDF") } // page margins would make it tiny
+                        continue
+                    }
                     let (img, pages) = try await Task.detached { (try Encoder.load(u), Encoder.pages(u)) }.value
                     let i = Item(name: u.lastPathComponent, image: img)
                     items.append(i); selected = i.id; log.add("Added file \(n) (\(kind))")
@@ -109,6 +131,17 @@ final class Model: ObservableObject {
     }
     func remove() { guard let i = index else { return }; items.remove(at: i); selected = items.isEmpty ? nil : items[min(i, items.count - 1)].id }
     func rotate() { if let i = index { items[i].turns = (items[i].turns + 1) % 4 } }
+    func setPage(_ p: Int) { if let i = index { items[i].page = p } }
+    func setJoin(_ j: Bool) { if let i = index { items[i].join = j } }
+    /// One list item per page of the selected PDF, so pages can be removed or rotated on their own.
+    func separate() {
+        guard let i = index, let src = items[i].pdf, src.pages.count > 1 else { return }
+        guard items.count - 1 + src.pages.count <= Model.maxItems else { fail("Too many pages to separate: the list holds \(Model.maxItems) items."); return }
+        let it = items[i], base = (it.name as NSString).deletingPathExtension
+        let parts = src.pages.map { Item(name: "\(base) p\($0)", image: it.image, turns: it.turns, pdf: PDFSource(data: src.data, pages: [$0]), page: $0) }
+        items.replaceSubrange(i...i, with: parts); selected = parts[0].id
+        log.add("Separated \(parts.count) pages")
+    }
 
     private var rendering = false
     func refresh(_ k: PreviewKey) async {
@@ -116,16 +149,23 @@ final class Model: ObservableObject {
         if Task.isCancelled { return }
         while rendering { try? await Task.sleep(nanoseconds: 20_000_000); if Task.isCancelled { return } } // one render at a time
         rendering = true; defer { rendering = false }
-        let img = index.map { items[$0].image }
-        if k.tab == .files ? img == nil : !hasText { preview = nil; previewError = nil; sizeNote = nil; return }
+        let item = index.map { items[$0] }
+        if k.tab == .files ? item == nil : !hasText { preview = nil; previewError = nil; sizeNote = nil; return }
         let r = await Task.detached { () -> Result<(CGImage?, String), Error> in
             Result {
                 if k.tab == .text {
                     let b = try TextRender.render(k.text, size: TextRender.sizes[k.size].1, bold: k.bold, align: k.align, turns: k.textTurns)
                     return (Encoder.preview(b, strength: k.strength), "")
                 }
-                let b = try Model.bitmap(img!, k.turns, k)
-                return (Model.sideBySide(Encoder.split(b).compactMap { Encoder.preview($0, strength: k.strength) }), Model.size(b))
+                let it = item!, pages = it.pageList.count
+                let one = pages > 1 && !(k.page == 0 && k.join) // separate pages: show the first
+                let b = try Model.bitmaps(it, k, firstOnly: one)[0]
+                var note = Model.size(b)
+                if k.split == 0 && it.pdf == nil { note = "True size needs a PDF, so this image prints at paper width. " + note }
+                if one { note += ". Page \(it.pageList[0]) shown; \(pages) pages print one after another, with tear gaps" }
+                else if pages > 1 { note += ". \(pages) pages joined" }
+                note += "."
+                return (Model.sideBySide(Encoder.split(b).compactMap { Encoder.preview($0, strength: k.strength) }), note)
             }
         }.value
         if Task.isCancelled { return }
@@ -135,14 +175,26 @@ final class Model: ObservableObject {
         }
     }
 
-    /// Split prints are usually labels and barcodes, so they get sharp black and white instead of dithering.
-    nonisolated static func bitmap(_ img: CGImage, _ turns: Int, _ k: PreviewKey) throws -> Bitmap {
-        try Encoder.render(img, mode: k.split > 1 ? .text : .photo, turns: turns, brightness: k.brightness, trim: k.trim, strips: k.split)
+    /// The prints for one item, before cutting into strips: one per page, or one if the pages are joined.
+    /// Split and True size prints are usually labels, forms and text, so they get sharp black and white instead of dithering.
+    nonisolated static func bitmaps(_ it: Item, _ k: PreviewKey, firstOnly: Bool = false) throws -> [Bitmap] {
+        let pdf = it.pdf, doc = try pdf.map { try Encoder.pdfDocument($0.data) }
+        let pages = firstOnly ? Array(it.pageList.prefix(1)) : it.pageList
+        func image(_ p: Int) throws -> (CGImage, Double?) { if let doc { let (i, ppm) = try Encoder.pdfPage(doc, p); return (i, ppm) }; return (it.image, nil) }
+        let list = doc == nil ? [0] : pages
+        let real = k.split == 0 && doc != nil
+        let n = try real ? list.map { p -> Int in let (i, ppm) = try image(p); return try Encoder.trueStrips(i, turns: it.turns, trim: k.trim, dotsPerPx: 8 / ppm!) }.max() ?? 1 : max(1, k.split)
+        let mode: Mode = n > 1 || real ? .text : .photo
+        let bs = try list.map { p -> Bitmap in
+            let (i, ppm) = try image(p)
+            return try Encoder.render(i, mode: mode, turns: it.turns, brightness: k.brightness, trim: k.trim, strips: n, dotsPerPx: real ? 8 / ppm! : nil)
+        }
+        return it.join && bs.count > 1 ? [try Encoder.stack(bs)] : bs
     }
     /// Size on paper at 8 dots per mm.
     nonisolated static func size(_ b: Bitmap) -> String {
         let n = b.width / Encoder.width, mm = "\(b.width / 8) × \(b.height / 8) mm"
-        return n > 1 ? "\(n) strips, together \(mm). Cut each strip along its marks and tape them side by side, dots counting from the left." : "Print size \(mm)"
+        return n > 1 ? "\(n) strips, together \(mm). Cut each strip along its marks and tape them side by side, dots counting from the left" : "Print size \(mm)"
     }
     /// Strip previews with a gap between them, showing where the cuts go.
     nonisolated static func sideBySide(_ p: [CGImage]) -> CGImage? {
@@ -242,9 +294,13 @@ final class Model: ObservableObject {
                     }
                     return try list.enumerated().flatMap { x -> [Job] in
                         let (k2, it) = x
-                        let parts = Encoder.split(try Model.bitmap(it.image, it.turns, k))
-                        let set = parts.enumerated().map { (j, b) in
-                            Job(name: "file \(k2 + 1)" + (parts.count > 1 ? " strip \(j + 1) of \(parts.count)" : ""), strips: Encoder.strips(b), rows: b.height)
+                        var key = k; key.page = it.page; key.join = it.join
+                        let bs = try Model.bitmaps(it, key)
+                        let set = bs.enumerated().flatMap { (pi, b) -> [Job] in
+                            let parts = Encoder.split(b)
+                            return parts.enumerated().map { (j, s) in
+                                Job(name: "file \(k2 + 1)" + (bs.count > 1 ? " page \(pi + 1) of \(bs.count)" : "") + (parts.count > 1 ? " strip \(j + 1) of \(parts.count)" : ""), strips: Encoder.strips(s), rows: s.height)
+                            }
                         }
                         return Array(repeating: set, count: n).flatMap { $0 }
                     }
@@ -406,8 +462,19 @@ struct ContentView: View {
                 HStack {
                     Toggle("Trim white edges", isOn: $m.trim)
                     Spacer(minLength: 0)
-                    Picker("Split", selection: $m.split) { Text("Off").tag(1); ForEach(2...4, id: \.self) { Text("\($0) strips").tag($0) } }.fixedSize()
-                        .help("For things wider than the paper, like a shipping label: prints side-by-side strips to cut along the marks and tape together. Trim white edges makes it as big as possible.")
+                    Picker("Size", selection: $m.split) { Text("Fit paper").tag(1); ForEach(2...4, id: \.self) { Text("\($0) strips").tag($0) }; Text("True size").tag(0) }.fixedSize()
+                        .help("Fit paper prints at the paper's width. Strips print bigger, side by side, to cut along the marks and tape together (a shipping label, say). True size prints a PDF at its real size, with as many strips as it needs.")
+                }
+                if let i = m.index, let src = m.items[i].pdf, src.pages.count > 1 {
+                    HStack {
+                        Picker("Pages", selection: Binding(get: { m.index.map { m.items[$0].page } ?? 0 }, set: { m.setPage($0) })) {
+                            Text("All (\(src.pages.count))").tag(0); ForEach(src.pages, id: \.self) { Text("Page \($0)").tag($0) }
+                        }.fixedSize()
+                        Toggle("Join pages", isOn: Binding(get: { m.index.map { m.items[$0].join } ?? true }, set: { m.setJoin($0) })).disabled(m.items[i].page != 0)
+                            .help("Print all pages as one continuous strip, without tear gaps between them")
+                        Spacer(minLength: 0)
+                        Button("Separate pages") { m.separate() }.disabled(m.busy).help("Turn each page into its own item, to remove or rotate pages one by one")
+                    }
                 }
                 if let s = m.sizeNote { Text(s).font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true) }
                 HStack {
